@@ -1,0 +1,414 @@
+name: PR Automation
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  checks: write
+
+jobs:
+  code-quality:
+    name: code-quality
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci || npm install
+
+      - name: Run ESLint
+        id: eslint
+        continue-on-error: true
+        run: |
+          set +e
+          npm run lint > eslint-report.txt 2>&1
+          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+          cat eslint-report.txt || true
+
+      - name: Run Prettier check
+        id: prettier
+        continue-on-error: true
+        run: |
+          set +e
+          if npx --no-install prettier --version >/dev/null 2>&1; then
+            npx --no-install prettier --check "**/*.{js,json,md,yml,yaml}" > prettier-report.txt 2>&1
+          else
+            npx prettier --check "**/*.{js,json,md,yml,yaml}" > prettier-report.txt 2>&1
+          fi
+          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+          cat prettier-report.txt || true
+
+      - name: Post Code Quality PR comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const readSafe = (p) => {
+              try { return fs.readFileSync(p, 'utf8'); } catch (e) { return 'No report available.'; }
+            };
+            const eslintOutput = readSafe('eslint-report.txt');
+            const prettierOutput = readSafe('prettier-report.txt');
+            const eslintExit = '${{ steps.eslint.outputs.exit_code }}';
+            const prettierExit = '${{ steps.prettier.outputs.exit_code }}';
+            const eslintStatus = eslintExit === '0' ? '✅ Passed' : '⚠️ Issues detected';
+            const prettierStatus = prettierExit === '0' ? '✅ Passed' : '⚠️ Issues detected';
+            const body = [
+              '## 🧹 Code Quality Report',
+              '',
+              `**ESLint:** ${eslintStatus}`,
+              `**Prettier:** ${prettierStatus}`,
+              '',
+              '<details><summary>ESLint output</summary>',
+              '',
+              '```',
+              eslintOutput.slice(0, 4000),
+              '```',
+              '',
+              '</details>',
+              '',
+              '<details><summary>Prettier output</summary>',
+              '',
+              '```',
+              prettierOutput.slice(0, 4000),
+              '```',
+              '',
+              '</details>'
+            ].join('
+');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body
+            });
+
+  testing-suite:
+    name: testing-suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci || npm install
+
+      - name: Run test suite
+        id: tests
+        continue-on-error: true
+        run: |
+          set +e
+          npm test -- --coverage > test-report.txt 2>&1
+          test_exit=$?
+          if [ $test_exit -ne 0 ]; then
+            npm test > test-report.txt 2>&1
+            test_exit=$?
+          fi
+          echo "exit_code=$test_exit" >> "$GITHUB_OUTPUT"
+          cat test-report.txt || true
+
+      - name: Generate coverage report
+        id: coverage
+        continue-on-error: true
+        run: |
+          set +e
+          mkdir -p coverage
+          if [ -d coverage ] && [ "$(ls -A coverage 2>/dev/null)" ]; then
+            echo "Coverage directory already populated"
+          else
+            npx --yes nyc --reporter=text-summary --reporter=lcov npm test > coverage/coverage-summary.txt 2>&1 || true
+          fi
+          if [ -f coverage/coverage-summary.txt ]; then
+            cat coverage/coverage-summary.txt
+          else
+            echo "Coverage summary unavailable" > coverage/coverage-summary.txt
+          fi
+
+      - name: Upload coverage artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: |
+            coverage/
+            test-report.txt
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Post Test Coverage PR comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const readSafe = (p) => {
+              try { return fs.readFileSync(p, 'utf8'); } catch (e) { return 'No report available.'; }
+            };
+            const testOutput = readSafe('test-report.txt');
+            const coverageOutput = readSafe('coverage/coverage-summary.txt');
+            const testExit = '${{ steps.tests.outputs.exit_code }}';
+            const testStatus = testExit === '0' ? '✅ All tests passed' : '⚠️ Some tests failed or warnings detected';
+            const body = [
+              '## 🧪 Test Coverage Report',
+              '',
+              `**Status:** ${testStatus}`,
+              '',
+              '<details><summary>Test output</summary>',
+              '',
+              '```',
+              testOutput.slice(0, 4000),
+              '```',
+              '',
+              '</details>',
+              '',
+              '<details><summary>Coverage summary</summary>',
+              '',
+              '```',
+              coverageOutput.slice(0, 4000),
+              '```',
+              '',
+              '</details>',
+              '',
+              'Coverage artifacts have been uploaded for download from this workflow run.'
+            ].join('
+');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body
+            });
+
+  security-scan:
+    name: security-scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci || npm install
+
+      - name: Run dependency vulnerability check (npm audit)
+        id: audit
+        continue-on-error: true
+        run: |
+          set +e
+          npm audit --json > audit-report.json 2>&1
+          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+          npm audit > audit-report.txt 2>&1 || true
+          cat audit-report.txt || true
+
+      - name: Scan for secrets in code changes
+        id: secrets
+        continue-on-error: true
+        run: |
+          set +e
+          : > secrets-report.txt
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+          if [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ]; then
+            git fetch origin "$BASE_SHA" "$HEAD_SHA" --depth=50 || true
+            DIFF=$(git diff "$BASE_SHA" "$HEAD_SHA" -- . ':(exclude)package-lock.json' || true)
+          else
+            DIFF=$(git diff HEAD~1 HEAD || true)
+          fi
+          PATTERNS='(AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|-----BEGIN (RSA|OPENSSH|DSA|EC|PGP) PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z\-_]{35}|sk_live_[0-9a-zA-Z]{20,}|password\s*=\s*["'\''][^"'\'']{4,}["'\''])'
+          if echo "$DIFF" | grep -E -i "$PATTERNS" > secrets-report.txt; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No potential secrets detected in PR diff." > secrets-report.txt
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+          cat secrets-report.txt
+
+      - name: Post Security Scan PR comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const readSafe = (p) => {
+              try { return fs.readFileSync(p, 'utf8'); } catch (e) { return 'No report available.'; }
+            };
+            const auditOutput = readSafe('audit-report.txt');
+            const secretsOutput = readSafe('secrets-report.txt');
+            const auditExit = '${{ steps.audit.outputs.exit_code }}';
+            const secretsFound = '${{ steps.secrets.outputs.found }}';
+            const depStatus = auditExit === '0' ? '✅ No known vulnerabilities' : '⚠️ Vulnerabilities found — review npm audit output';
+            const secretsStatus = secretsFound === 'true' ? '⚠️ Potential secrets detected — please review' : '✅ No secrets detected in diff';
+            const body = [
+              '## 🔐 Security Scan Report',
+              '',
+              '### Dependencies',
+              `**Vulnerabilities:** ${depStatus}`,
+              '',
+              '<details><summary>npm audit output</summary>',
+              '',
+              '```',
+              auditOutput.slice(0, 4000),
+              '```',
+              '',
+              '</details>',
+              '',
+              '### Secrets scan',
+              secretsStatus,
+              '',
+              '<details><summary>Secret scan output</summary>',
+              '',
+              '```',
+              secretsOutput.slice(0, 4000),
+              '```',
+              '',
+              '</details>'
+            ].join('
+');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body
+            });
+
+  build-validation:
+    name: build-validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci || npm install
+
+      - name: Build application
+        id: build
+        continue-on-error: true
+        run: |
+          set +e
+          mkdir -p build-output
+          if npm run | grep -E "^\s*build" >/dev/null 2>&1; then
+            npm run build > build-output/build.log 2>&1
+            echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+          else
+            echo "No build script defined; performing syntax check on JS files." > build-output/build.log
+            find . -path ./node_modules -prune -o -name "*.js" -print | xargs -I {} node --check {} >> build-output/build.log 2>&1
+            echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+          fi
+          cat build-output/build.log || true
+
+      - name: Validate endpoints
+        id: endpoints
+        continue-on-error: true
+        run: |
+          set +e
+          : > build-output/endpoints.log
+          if [ -f server.js ] || [ -f index.js ] || [ -f app.js ]; then
+            ENTRY=""
+            for f in server.js index.js app.js; do
+              if [ -f "$f" ]; then ENTRY="$f"; break; fi
+            done
+            echo "Starting application from $ENTRY" >> build-output/endpoints.log
+            PORT=3000 node "$ENTRY" > build-output/server.log 2>&1 &
+            SERVER_PID=$!
+            sleep 5
+            for path in "/" "/health" "/api" "/status"; do
+              code=$(curl -s -o /dev/null -w "%{http_code}" "http://localhost:3000$path" || echo "000")
+              echo "GET $path -> HTTP $code" >> build-output/endpoints.log
+            done
+            kill $SERVER_PID 2>/dev/null || true
+          else
+            echo "No server entry point found; skipping endpoint checks." >> build-output/endpoints.log
+          fi
+          cat build-output/endpoints.log
+
+      - name: Create deployment preview artifacts
+        run: |
+          mkdir -p build-output/preview
+          {
+            echo "# Deployment Preview"
+            echo ""
+            echo "PR: #${{ github.event.pull_request.number }}"
+            echo "Commit: ${{ github.event.pull_request.head.sha }}"
+            echo "Built: $(date -u)"
+          } > build-output/preview/README.md
+          cp -r build-output/*.log build-output/preview/ 2>/dev/null || true
+
+      - name: Upload deployment preview artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployment-preview
+          path: build-output/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Post Build Validation PR comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const readSafe = (p) => {
+              try { return fs.readFileSync(p, 'utf8'); } catch (e) { return 'No report available.'; }
+            };
+            const buildOutput = readSafe('build-output/build.log');
+            const endpointsOutput = readSafe('build-output/endpoints.log');
+            const buildExit = '${{ steps.build.outputs.exit_code }}';
+            const buildStatus = buildExit === '0' ? '✅ Build succeeded' : '⚠️ Build issues detected';
+            const body = [
+              '## 🏗️ Build Validation',
+              '',
+              `**Status:** ${buildStatus}`,
+              '',
+              '<details><summary>Build log</summary>',
+              '',
+              '```',
+              buildOutput.slice(0, 4000),
+              '```',
+              '',
+              '</details>',
+              '',
+              '<details><summary>Endpoint validation</summary>',
+              '',
+              '```',
+              endpointsOutput.slice(0, 4000),
+              '```',
+              '',
+              '</details>',
+              '',
+              'Deployment preview artifacts have been uploaded.'
+            ].join('
+');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body
+            });
